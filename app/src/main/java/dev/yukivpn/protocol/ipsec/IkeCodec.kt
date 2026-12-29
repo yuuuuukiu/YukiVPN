@@ -16,6 +16,7 @@ object IkePayloadType {
     const val DELETE = 12
     const val VENDOR_ID = 13
     const val NAT_D = 20
+    const val NAT_OA = 21
 }
 
 data class IkePayload(val type: Int, val body: ByteArray)
@@ -56,7 +57,7 @@ data class IkePacket(val header: IkeHeader, val payloads: List<IkePayload>, val 
         const val MAIN_MODE = 2
         const val QUICK_MODE = 32
 
-        fun decode(bytes: ByteArray): IkePacket {
+        internal fun decodeHeader(bytes: ByteArray): IkeHeader {
             require(bytes.size >= HEADER_SIZE) { "Truncated ISAKMP header" }
             val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN)
             val cookieI = ByteArray(8).also(buffer::get)
@@ -69,12 +70,16 @@ data class IkePacket(val header: IkeHeader, val payloads: List<IkePayload>, val 
             val messageId = buffer.int
             val length = buffer.int
             require(length in HEADER_SIZE..bytes.size) { "Invalid ISAKMP length" }
-            val body = bytes.copyOfRange(HEADER_SIZE, length)
-            val header = IkeHeader(cookieI, cookieR, first, exchange, flags, messageId, length)
-            return if (flags and FLAG_ENCRYPTED != 0) {
+            return IkeHeader(cookieI, cookieR, first, exchange, flags, messageId, length)
+        }
+
+        fun decode(bytes: ByteArray): IkePacket {
+            val header = decodeHeader(bytes)
+            val body = bytes.copyOfRange(HEADER_SIZE, header.length)
+            return if (header.flags and FLAG_ENCRYPTED != 0) {
                 IkePacket(header, emptyList(), body)
             } else {
-                IkePacket(header, decodePayloads(first, body))
+                IkePacket(header, decodePayloads(header.firstPayload, body))
             }
         }
 

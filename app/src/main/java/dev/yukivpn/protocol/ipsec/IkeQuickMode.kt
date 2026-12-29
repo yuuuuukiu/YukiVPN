@@ -34,7 +34,12 @@ class IkeQuickMode(
         )
         val idLocal = ipv4Id(session.localAddress.address)
         val idRemote = ipv4Id(session.remoteAddress.address)
-        val requestRest = listOf(sa, IkePayload(IkePayloadType.NONCE, nonceI), idLocal, idRemote)
+        // RFC 3947 §5.2: send both original addresses in initiator, responder order.
+        val requestRest = listOf(
+            sa, IkePayload(IkePayloadType.NONCE, nonceI), idLocal, idRemote,
+            originalAddress(session.localAddress.address),
+            originalAddress(session.remoteAddress.address),
+        )
         val hash1 = IkeCrypto.hmacSha1(
             session.keys.skeyidA,
             intBytes(messageId) + IkePacket.encodePayloads(requestRest),
@@ -52,7 +57,7 @@ class IkeQuickMode(
             requestPlaintext,
         )
         val request = encryptedPacket(session, messageId, IkePayloadType.HASH, requestCiphertext)
-        val response = exchange(session, request)
+        val response = exchange(session, request, messageId)
         val responseCiphertext = requireNotNull(response.encryptedBody)
         val responseIv = requestCiphertext.takeLast(blockSize).toByteArray()
         val responsePlaintext = IkeCrypto.crypt(
@@ -129,25 +134,48 @@ class IkeQuickMode(
         return output.copyOf(size)
     }
 
-    private fun exchange(session: IkeV1PskClient.Phase1Session, request: ByteArray): IkePacket {
-        repeat(MAX_RETRIES) {
-            send(session, request)
-            try {
+    private fun exchange(session: IkeV1PskClient.Phase1Session, request: ByteArray, messageId: Int): IkePacket {
+        val socket = session.socket
+        val timeout = socket.soTimeout
+        try {
+            repeat(MAX_RETRIES) {
+                send(session, request)
+                val deadline = System.nanoTime() + timeout * 1_000_000L
                 val datagram = DatagramPacket(ByteArray(8192), 8192)
-                session.socket.receive(datagram)
-                val wire = datagram.data.copyOf(datagram.length)
-                if (wire.size <= 4 || !wire.copyOfRange(0, 4).contentEquals(ByteArray(4))) return@repeat
-                val response = IkePacket.decode(wire.copyOfRange(4, wire.size))
-                require(response.header.initiatorCookie.contentEquals(session.initiatorCookie))
-                require(response.header.responderCookie.contentEquals(session.responderCookie))
-                require(response.header.exchangeType == IkePacket.QUICK_MODE)
-                return response
-            } catch (_: SocketTimeoutException) {
-                // Retransmit Quick Mode request.
+                while (true) {
+                    val remaining = deadline - System.nanoTime()
+                    if (remaining <= 0) break
+                    socket.soTimeout = ((remaining + 999_999) / 1_000_000).toInt()
+                    datagram.length = datagram.data.size
+                    try {
+                        socket.receive(datagram)
+                    } catch (_: SocketTimeoutException) {
+                        break
+                    }
+                    val wire = datagram.data
+                    if (datagram.length < 4 + IkePacket.HEADER_SIZE || ByteBuffer.wrap(wire).int != 0) continue
+                    val bytes = wire.copyOfRange(4, datagram.length)
+                    val header = try {
+                        IkePacket.decodeHeader(bytes)
+                    } catch (_: IllegalArgumentException) {
+                        continue
+                    }
+                    if (header.exchangeType != IkePacket.QUICK_MODE || header.messageId != messageId ||
+                        !header.initiatorCookie.contentEquals(session.initiatorCookie) ||
+                        !header.responderCookie.contentEquals(session.responderCookie)
+                    ) continue
+                    require(header.flags and IkePacket.FLAG_ENCRYPTED != 0) { "Unencrypted Quick Mode response" }
+                    return IkePacket(header, emptyList(), bytes.copyOfRange(IkePacket.HEADER_SIZE, header.length))
+                }
             }
+        } finally {
+            socket.soTimeout = timeout
         }
         throw SocketTimeoutException("IPsec Quick Mode timed out")
     }
+
+    private fun originalAddress(address: ByteArray) =
+        IkePayload(IkePayloadType.NAT_OA, byteArrayOf(1, 0, 0, 0) + address)
 
     private fun send(session: IkeV1PskClient.Phase1Session, packet: ByteArray) {
         val wire = ByteArray(4) + packet
