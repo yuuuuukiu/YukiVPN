@@ -2,10 +2,17 @@ package dev.yukivpn.protocol.ipsec
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 
 class EspL2tpTransportTest {
     @Test
@@ -65,6 +72,71 @@ class EspL2tpTransportTest {
                         assertArrayEquals(response, first.receive())
                     }
                 }
+            }
+        }
+    }
+
+    @Test
+    fun `quick mode sends NAT OA and waits for the matching encrypted response`() {
+        val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
+        DatagramSocket(0, loopback).use { client ->
+            DatagramSocket(0, loopback).use { server ->
+                client.connect(loopback, server.localPort)
+                server.connect(loopback, client.localPort)
+                client.soTimeout = 2000
+                server.soTimeout = 2000
+                val local = InetAddress.getByName("192.0.2.1") as Inet4Address
+                val session = phase(client, loopback).copy(localAddress = local)
+                val task = FutureTask { IkeQuickMode().negotiate(session) }
+                Thread(task).start()
+                val datagram = DatagramPacket(ByteArray(4096), 4096)
+                server.receive(datagram)
+                val request = IkePacket.decode(datagram.data.copyOfRange(4, datagram.length))
+                val id = ByteBuffer.allocate(4).putInt(request.header.messageId).array()
+                val iv = MessageDigest.getInstance("SHA-1").digest(session.phase1Iv + id).copyOf(16)
+                val ciphertext = requireNotNull(request.encryptedBody)
+                val key = session.keys.encryptionKey
+                val plain = IkeCrypto.crypt(false, session.transform, key, iv, ciphertext)
+                val payloads = IkePacket.decodePayloads(request.header.firstPayload, plain)
+                val addresses = payloads.filter { it.type == 21 }
+                assertEquals(2, addresses.size)
+                assertArrayEquals(byteArrayOf(1, 0, 0, 0) + local.address, addresses[0].body)
+                assertArrayEquals(byteArrayOf(1, 0, 0, 0) + loopback.address, addresses[1].body)
+                val auth = session.keys.skeyidA
+                assertArrayEquals(IkeCrypto.hmacSha1(auth, id + IkePacket.encodePayloads(payloads.drop(1))), payloads[0].body)
+
+                fun send(header: IkeHeader, body: ByteArray) {
+                    val wire = ByteArray(4) + IkePacket(header, emptyList(), body).encode()
+                    server.send(DatagramPacket(wire, wire.size))
+                }
+                // An unrelated Informational with a truncated payload must not abort Quick Mode.
+                send(request.header.copy(exchangeType = 5, flags = 0), byteArrayOf(0))
+                send(request.header.copy(initiatorCookie = ByteArray(8)), ByteArray(16))
+                send(request.header.copy(responderCookie = ByteArray(8)), ByteArray(16))
+                send(request.header.copy(messageId = request.header.messageId + 1), ByteArray(16))
+                val esp = EspTransform(IpsecSa.ESP_AES_CBC, 128)
+                val rest = listOf(IpsecSa.quickMode(1234, listOf(esp)), IkePayload(IkePayloadType.NONCE, ByteArray(20)))
+                val nonce = payloads.first { it.type == IkePayloadType.NONCE }.body
+                val hash = IkeCrypto.hmacSha1(auth, id + nonce + IkePacket.encodePayloads(rest))
+                val response = IkePacket.encodePayloads(listOf(IkePayload(IkePayloadType.HASH, hash)) + rest)
+                send(request.header, IkeCrypto.crypt(true, session.transform, key, ciphertext.takeLast(16).toByteArray(), response))
+                assertEquals(1234, task.get(3, TimeUnit.SECONDS).outboundSpi)
+                assertEquals(2000, client.soTimeout)
+            }
+        }
+    }
+
+    @Test
+    fun `quick mode restores the socket timeout when the gateway does not reply`() {
+        val loopback = InetAddress.getByName("127.0.0.1") as Inet4Address
+        DatagramSocket(0, loopback).use { client ->
+            DatagramSocket(0, loopback).use { server ->
+                client.connect(loopback, server.localPort)
+                client.soTimeout = 50
+                assertThrows(SocketTimeoutException::class.java) {
+                    IkeQuickMode().negotiate(phase(client, loopback))
+                }
+                assertEquals(50, client.soTimeout)
             }
         }
     }
